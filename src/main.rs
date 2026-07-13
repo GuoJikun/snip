@@ -84,7 +84,7 @@ fn main() -> Result<()> {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let name_pcwstr = windows_core::PCWSTR::from_raw(mutex_name.as_ptr());
+        let name_pcwstr = windows::core::PCWSTR::from_raw(mutex_name.as_ptr());
         let _mutex = unsafe { CreateMutexW(None, false, name_pcwstr) };
         match _mutex {
             Ok(h) => {

@@ -2853,7 +2853,6 @@ dependencies = [
  "log",
  "simplelog",
  "windows",
- "windows-core",
 ]
 
 [[package]]
