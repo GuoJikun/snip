@@ -29,13 +29,17 @@ pub struct Screen {
 
 /// 取鼠标所在显示器，并抓取它的画面。
 pub fn capture_monitor_under_cursor() -> Result<Screen> {
+    log::info!("[capture] 获取鼠标位置...");
     let mut cursor = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut cursor) }?;
+    log::info!("[capture] 鼠标位置: ({}, {})", cursor.x, cursor.y);
 
+    log::info!("[capture] MonitorFromPoint...");
     let hmon: HMONITOR = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
     if hmon.is_invalid() {
         return Err(anyhow!("MonitorFromPoint failed"));
     }
+    log::info!("[capture] 显示器句柄有效");
 
     // 读取显示器物理矩形。
     let mut info: MONITORINFOEXW = unsafe { zeroed() };
@@ -56,6 +60,7 @@ pub fn capture_monitor_under_cursor() -> Result<Screen> {
     let log_top = top as f32 / scale;
     let log_w = phys_w as f32 / scale;
     let log_h = phys_h as f32 / scale;
+    log::info!("[capture] 物理: {}x{}, DPI: {}x{}, scale={:.2}, 逻辑: {:.0}x{:.0}", phys_w, phys_h, dpi_x, dpi_y, scale, log_w, log_h);
 
     // 抓取物理像素。
     let screen_dc = unsafe { GetDC(HWND::default()) };
@@ -67,6 +72,7 @@ pub fn capture_monitor_under_cursor() -> Result<Screen> {
         let mem_dc: HDC = CreateCompatibleDC(screen_dc);
         let bmp = CreateCompatibleBitmap(screen_dc, phys_w as i32, phys_h as i32);
         let old: HGDIOBJ = SelectObject(mem_dc, bmp);
+        log::info!("[capture] BitBlt 抓屏...");
         BitBlt(
             mem_dc,
             0,
@@ -103,6 +109,7 @@ pub fn capture_monitor_under_cursor() -> Result<Screen> {
         let _ = DeleteObject(bmp);
         let _ = DeleteDC(mem_dc);
 
+        log::info!("[capture] GetDIBits 完成，BGRA->RGBA 转换中...");
         // BGRA -> RGBA，并置 alpha=255。
         for px in buf.chunks_exact_mut(4) {
             let (b, g, r) = (px[0], px[1], px[2]);
@@ -118,6 +125,7 @@ pub fn capture_monitor_under_cursor() -> Result<Screen> {
         ReleaseDC(HWND::default(), screen_dc);
     }
 
+    log::info!("[capture] 抓屏完成 {}x{}", phys_w, phys_h);
     Ok(Screen {
         phys_w,
         phys_h,

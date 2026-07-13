@@ -27,7 +27,7 @@ src/
 1. **GUI 用 egui/eframe**，不是 Tauri。理由：纯 Rust、透明置顶覆盖层实现最省事。
 2. **屏幕抓取用 `windows` crate 的 GDI `BitBlt`**，不依赖 `scrap`/`image` 抓取（`image` 仅作可选 PNG 保存预留，目前未接入）。
 3. **多显示器策略：截鼠标所在屏幕**。`MonitorFromPoint(GetCursorPos())` + `GetDpiForMonitor(MDT_EFFECTIVE_DPI)` 换算逻辑坐标。
-4. **截图/贴图是独立 eframe 窗口**，每次热键 spawn 新线程跑 `eframe::run_native`。主线程只在 `mpsc` 上收事件，自身不跑 GUI（避免 GUI 阻塞热键）。
+4. **截图/贴图的 eframe 窗口必须在主线程运行**（Windows 限制：eframe/winit 的 EventLoop 不能在非主线程创建）。主线程在 `mpsc` 上收事件，收到后直接调用 `overlay::run()` / `paste::run()`（阻塞直到窗口关闭），然后回到事件循环。热键线程负责消息泵 + 发送事件。
 5. **截图结果在内存共享**：`Arc<Mutex<Option<PasteImage>>>` 存最近一次裁剪图，供 F3 贴图复用。
 6. 热键触发期间用 `Arc<AtomicBool>` 防止重复截图。
 
@@ -55,6 +55,7 @@ src/
 - 关闭窗口：`ctx.send_viewport_cmd(egui::ViewportCommand::Close)`。
 - 移动窗口：**`ViewportInfo` 没有 `position` 字段**，无法读当前窗口位置。贴图拖拽改用 `windows::GetCursorPos()`（全局光标）− 窗口内偏移 = 窗口左上角，再 `ViewportCommand::OuterPosition(np)`。
 - `painter.image(tex_id, rect, uv_rect, tint)`：`uv_rect` 用 `Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0,1.0))` 表示整图。
+- **eframe 必须在主线程运行**：Windows 上 winit 的 `EventLoop` 不能在非主线程创建（会 panic：`Initializing the event loop outside of the main thread`）。截图/贴图窗口必须在主线程的事件循环中直接调用 `overlay::run()` / `paste::run()`，不能 `thread::spawn`。
 
 ### D. global-hotkey 0.6.4（注意版本！）
 - 安装的是 **0.6.4**（非 0.8）。**没有** `on_hotkey_event` 方法。

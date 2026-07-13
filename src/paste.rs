@@ -8,6 +8,7 @@ use eframe::egui::{
 
 pub struct PasteApp {
     tex: Option<TextureHandle>,
+    focus_sent: bool,
     image_w: f32,
     image_h: f32,
     zoom: f32,
@@ -20,6 +21,7 @@ impl PasteApp {
     pub fn new(img: &PasteImage) -> Self {
         Self {
             tex: None,
+            focus_sent: false,
             image_w: img.width as f32,
             image_h: img.height as f32,
             zoom: 1.0,
@@ -39,6 +41,10 @@ impl PasteApp {
 
 impl eframe::App for PasteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.focus_sent {
+            self.focus_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
