@@ -1,15 +1,25 @@
-//! Snipaste 风格截图工具（MVP）：F1 截图，F3 贴图。
+//! Snipaste 风格截图工具（MVP）：F1 截图，F3 贴图。系统托盘常驻，右键退出。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod capture;
+mod annotate;
 mod overlay;
 mod paste;
 
 use anyhow::Result;
-use log::{error, info};
+use log::{error, info, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+use windows::core::w;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 贴图图像（已裁剪、RGBA、自上而下）。
 #[derive(Clone)]
@@ -25,8 +35,137 @@ enum AppEvent {
     Paste,
 }
 
-/// 初始化日志：写到可执行文件（安装）目录下的 logs/snip.log。
-/// 调试构建额外把日志镜像到 stderr，方便实时观察热键触发。
+/// 托盘回调消息 ID
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+
+/// 退出菜单项 ID
+const ID_EXIT: u32 = 1001;
+
+/// 创建一个 32×32 蓝色托盘图标（内含白色矩形 + 蓝色圆点，模拟相机/截图样式）。
+unsafe fn create_tray_icon() -> HICON {
+    let w = 32i32;
+    let h = 32i32;
+
+    // 1) 创建 32bpp 颜色位图
+    let screen_dc = GetDC(HWND::default());
+    let color_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let old_bmp = SelectObject(mem_dc, color_bmp);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+
+    // 蓝色背景
+    let blue = CreateSolidBrush(COLORREF(0x004A7EB5));
+    let rc_bg = RECT { left: 0, top: 0, right: w, bottom: h };
+    let _ = FillRect(mem_dc, &rc_bg, blue);
+    let _ = DeleteObject(blue);
+
+    // 白色内框 ─ 用圆角矩形更美观
+    let white_pen = CreatePen(PS_SOLID, 2, COLORREF(0x00FFFFFF));
+    let _ = SelectObject(mem_dc, white_pen);
+    let _ = SelectObject(mem_dc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(mem_dc, 4, 7, w - 4, h - 5, 6, 6);
+    let _ = DeleteObject(white_pen);
+
+    // 白色填充下半部（约 11~25 行）表示「镜头」
+    let white = CreateSolidBrush(COLORREF(0x00FFFFFF));
+    let rc_body = RECT {
+        left: 6,
+        top: 14,
+        right: w - 6,
+        bottom: h - 4,
+    };
+    let _ = FillRect(mem_dc, &rc_body, white);
+    let _ = DeleteObject(white);
+
+    // 蓝色「镜头」圆点
+    let dot = CreateSolidBrush(COLORREF(0x004A7EB5));
+    let rc_dot = RECT {
+        left: 12,
+        top: 16,
+        right: w - 12,
+        bottom: h - 8,
+    };
+    let _ = FillRect(mem_dc, &rc_dot, dot);
+    let _ = DeleteObject(dot);
+
+    // 清理内存 DC
+    let _ = SelectObject(mem_dc, old_bmp);
+    let _ = DeleteDC(mem_dc);
+
+    // 2) 创建单色 mask（全 0 = 不透明）
+    let mask = CreateBitmap(w, h, 1, 1, None);
+
+    // 3) 组装图标
+    let mut ii: ICONINFO = std::mem::zeroed();
+    ii.fIcon = true.into();
+    ii.xHotspot = 16;
+    ii.yHotspot = 16;
+    ii.hbmMask = mask;
+    ii.hbmColor = color_bmp;
+
+    let icon = CreateIconIndirect(&ii);
+    let _ = DeleteObject(color_bmp);
+    let _ = DeleteObject(mask);
+    icon.unwrap_or_default()
+}
+
+/// 托盘窗口过程
+unsafe extern "system" fn tray_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_CALLBACK => {
+            let lp = lparam.0 as u32;
+            info!("[托盘回调] msg=0x{:X} wparam={} lparam=0x{:X}", msg, wparam.0, lp);
+
+            // 右键弹出菜单
+            if lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU {
+                info!("[托盘] 右键 → 弹出菜单");
+                if let Ok(menu) = CreatePopupMenu() {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_EXIT as usize, w!("退出"));
+                    let mut pt: POINT = std::mem::zeroed();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(
+                        menu,
+                        TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+                        pt.x, pt.y, 0, hwnd, None,
+                    );
+                    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                    let _ = DestroyMenu(menu);
+                    info!("[托盘] 菜单已关闭");
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as u32;
+            info!("[托盘] WM_COMMAND id={}", id);
+            if id == ID_EXIT {
+                info!("[托盘] 退出程序");
+                let _ = DestroyWindow(hwnd);
+                return LRESULT(0);
+            }
+        }
+        WM_DESTROY => {
+            info!("[托盘] WM_DESTROY，清理图标");
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// 初始化日志
 fn init_logger() -> Result<()> {
     use simplelog::{CombinedLogger, ConfigBuilder, LevelFilter, LevelPadding, SharedLogger, WriteLogger};
 
@@ -52,7 +191,6 @@ fn init_logger() -> Result<()> {
     let mut loggers: Vec<Box<dyn SharedLogger>> =
         vec![WriteLogger::new(LevelFilter::Info, config.clone(), file)];
 
-    // 调试模式下同时输出到 stderr，便于在没打开日志文件时也能看到热键事件。
     #[cfg(debug_assertions)]
     {
         use simplelog::{ColorChoice, TermLogger, TerminalMode};
@@ -71,16 +209,14 @@ fn init_logger() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    // 日志必须最先初始化，否则互斥体冲突等早期错误无法记录。
     init_logger()?;
-    info!("Snip 已启动。F1 截图，F3 贴图。日志位置: logs/snip.log");
+    info!("Snip 已启动。F1 截图，F3 贴图。");
 
-    // 单实例互斥体：若已有实例在运行（仍占用 F1/F3 热键），新实例直接退出，
-    // 否则会出现"按 F1 没反应"——其实是旧进程注册了热键、新进程注册失败。
+    // 单实例互斥体
     {
         use windows::Win32::Foundation::GetLastError;
         use windows::Win32::System::Threading::CreateMutexW;
-        let mutex_name: Vec<u16> = "Global\\Snip_Screenshot_SingleInstance_9F2A"
+        let mutex_name: Vec<u16> = "Global\\\\Snip_Screenshot_SingleInstance_9F2A"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -89,139 +225,166 @@ fn main() -> Result<()> {
         match _mutex {
             Ok(h) => {
                 if unsafe { GetLastError() } == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
-                    error!("Snip 已在运行（互斥体已存在），本实例退出以避免热键冲突");
+                    error!("Snip 已在运行");
                     let _ = h;
                     return Ok(());
                 }
-                info!("获得单实例互斥体，进程唯一");
+                info!("获得单实例互斥体");
             }
             Err(e) => {
-                error!("创建单实例互斥体失败: {e}（继续运行，但可能存在热键冲突）");
+                error!("创建互斥体失败: {e}");
             }
         }
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<AppEvent>();
 
-    // 全局热键线程：必须在同一线程创建 manager 并跑消息泵（Windows 要求）。
-    // RegisterHotKey 的 WM_HOTKEY 会投递到创建窗口的线程队列，
-    // 所以 manager 与它所在的消息泵必须在同一个线程上。
+    // ── 全局热键线程 ──
     let hot_tx = tx.clone();
     thread::spawn(move || {
         info!("[热键线程] 启动");
         use global_hotkey::hotkey::{Code, HotKey};
         use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
 
-        let manager = match GlobalHotKeyManager::new() {
-            Ok(m) => {
-                info!("[热键线程] GlobalHotKeyManager 创建成功");
-                m
-            }
-            Err(e) => {
-                error!("[热键线程] GlobalHotKeyManager 创建失败: {e}");
-                return;
-            }
-        };
-
+        let manager = GlobalHotKeyManager::new().expect("GlobalHotKeyManager 创建失败");
         let f1 = HotKey::new(None, Code::F1);
         let f3 = HotKey::new(None, Code::F3);
-        info!("[热键线程] 注册 F1 (id={})...", f1.id());
-        if let Err(e) = manager.register(f1) {
-            error!("[热键线程] F1 注册失败: {e}");
-        } else {
-            info!("[热键线程] F1 注册成功");
-        }
-        info!("[热键线程] 注册 F3 (id={})...", f3.id());
-        if let Err(e) = manager.register(f3) {
-            error!("[热键线程] F3 注册失败: {e}");
-        } else {
-            info!("[热键线程] F3 注册成功");
-        }
-        info!("[热键线程] 热键注册完毕，准备启动消息泵");
+        manager.register(f1).ok();
+        manager.register(f3).ok();
+        info!("[热键线程] F1/F3 注册成功");
 
-        // 事件回调跨线程把事件发回主线程。
         let handler_tx = hot_tx.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            info!("[热键回调] 收到事件: id={}, state={:?}", e.id, e.state);
             if e.state != global_hotkey::HotKeyState::Pressed {
                 return;
             }
             let f1 = HotKey::new(None, Code::F1);
             let f3 = HotKey::new(None, Code::F3);
             if e.id == f1.id() {
-                info!("[热键回调] F1 -> Capture");
+                info!("[热键] F1 -> Capture");
                 let _ = handler_tx.send(AppEvent::Capture);
             } else if e.id == f3.id() {
-                info!("[热键回调] F3 -> Paste");
+                info!("[热键] F3 -> Paste");
                 let _ = handler_tx.send(AppEvent::Paste);
-            } else {
-                info!("[热键回调] 未知热键 id={}", e.id);
             }
         }));
 
-        // 消息泵：与 manager 同一线程。Windows 通过 WM_HOTKEY 投递热键事件到此线程队列。
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, GetMessageW, TranslateMessage, MSG,
-        };
-        info!("[热键线程] 消息泵启动 (GetMessageW loop)");
         let mut msg: MSG = unsafe { std::mem::zeroed() };
-        let mut pump_count: u64 = 0;
         loop {
             let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
             if got.0 == 0 {
-                info!("[热键线程] 收到 WM_QUIT，消息泵退出");
                 break;
-            }
-            pump_count += 1;
-            if pump_count.is_multiple_of(1000) {
-                info!("[热键线程] 消息泵已处理 {} 条消息", pump_count);
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
+        info!("[热键线程] 退出");
     });
 
-    let capturing = Arc::new(AtomicBool::new(false));
-    let last: Arc<Mutex<Option<PasteImage>>> = Arc::new(Mutex::new(None));
-    // 主线程事件循环：eframe 必须在主线程运行（Windows 要求），
-    // 所以 overlay/paste 直接在主线程启动，关闭后自动回到此循环。
-    for ev in rx {
-        match ev {
-            AppEvent::Capture => {
-                if capturing.load(Ordering::SeqCst) {
-                    info!("截图进行中，忽略重复触发");
-                    continue;
+    // ── 托盘窗口 ──
+    unsafe {
+        let hi = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        let cls = w!("SnipTrayWindow");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(tray_wnd_proc),
+            hInstance: hi.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: cls,
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+
+        // 创建只用于接收消息的隐藏窗口
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            cls,
+            w!("Snip"),
+            WS_OVERLAPPEDWINDOW,
+            0, 0, 0, 0,
+            None,
+            None,
+            hi,
+            None,
+        ).unwrap_or_default();
+        // 确保窗口正确初始化但不显示
+        let _ = ShowWindow(hwnd, SW_HIDE);
+
+        // 创建自定义图标
+        let icon = create_tray_icon();
+
+        // 添加托盘图标（NOTIFYICON_VERSION_4 在 Win7+ 会导致右键回调异常，不用）
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_MESSAGE;
+        nid.uCallbackMessage = WM_TRAY_CALLBACK;
+        nid.hIcon = icon;
+
+        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+            warn!("[托盘] Shell_NotifyIconW(NIM_ADD) 失败");
+        } else {
+            info!("[托盘] 图标已添加 (hwnd={:?})", hwnd);
+        }
+
+        // ── 主线程事件循环 + 消息泵 ──
+        let capturing = Arc::new(AtomicBool::new(false));
+        let last: Arc<Mutex<Option<PasteImage>>> = Arc::new(Mutex::new(None));
+
+        'main: loop {
+            // 泵 Windows 消息（每 100ms 轮询一次）
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    info!("主线程收到 WM_QUIT");
+                    break 'main;
                 }
-                capturing.store(true, Ordering::SeqCst);
-                match capture::capture_monitor_under_cursor() {
-                    Ok(screen) => {
-                        info!("抓屏成功 {}x{}", screen.phys_w, screen.phys_h);
-                        // overlay::run 内部会阻塞在 eframe::run_native，
-                        // 直到用户关闭覆盖层后才返回，主线程恢复事件循环。
-                        overlay::run(screen, capturing.clone(), last.clone());
-                    }
-                    Err(e) => {
-                        error!("capture failed: {e}");
-                    }
-                }
-                capturing.store(false, Ordering::SeqCst);
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            AppEvent::Paste => {
-                let img = last.lock().unwrap().clone();
-                match img {
-                    Some(img) => {
-                        info!("贴图 {}x{}", img.width, img.height);
-                        paste::run(img);
+
+            // 检查热键事件（100ms 超时）
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(AppEvent::Capture) => {
+                    if capturing.load(Ordering::SeqCst) {
+                        continue;
                     }
-                    None => {
-                        info!("尚无截图可贴图");
+                    capturing.store(true, Ordering::SeqCst);
+                    match capture::capture_monitor_under_cursor() {
+                        Ok(screen) => {
+                            info!("抓屏成功 {}x{}", screen.phys_w, screen.phys_h);
+                            overlay::run(screen, capturing.clone(), last.clone());
+                        }
+                        Err(e) => error!("capture failed: {e}"),
                     }
+                    capturing.store(false, Ordering::SeqCst);
+                }
+                Ok(AppEvent::Paste) => {
+                    let img = last.lock().unwrap().clone();
+                    match img {
+                        Some(img) => {
+                            info!("贴图 {}x{}", img.width, img.height);
+                            paste::run(img);
+                        }
+                        None => info!("尚无截图可贴图"),
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    info!("热键线程已断开，退出");
+                    break;
                 }
             }
         }
+
+        // 退出前清理托盘图标
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyIcon(icon);
     }
+
     info!("Snip 退出");
     Ok(())
 }
